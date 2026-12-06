@@ -1,54 +1,121 @@
 trigger:
- branches:
-   include:
-     - main
+  branches:
+    include:
+      - main
 
-pool: pipeline pool
- 
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  name: pipeline pool
+
+variables:
+  terraformVersion: '1.14.8'
+  azureServiceConnection: 'devopsconnection'
+  stateResourceGroup: 'rgpipeline'
+  stateStorageAccount: 'stg123pipeline'
+  stateContainer: 'contpipeline'
+  stateKey: 'terraform.tfstate'
+  terraformPlanFile: '$(Build.ArtifactStagingDirectory)/tfplan'
+
 stages:
-  - stage: Terraform
-    displayName: Terraform Infra Pipeline
+  - stage: Validate
+    displayName: Terraform validation
     jobs:
-      - job: terraformjob 
-        displayName: Terraform init plan
+      - job: Validate
+        displayName: Format and validate
         steps:
-        - task: TerraformInstaller@1
-          inputs:
-            terraformVersion: 'latest'
-        - task: TerraformTask@5
-          inputs:
-            provider: 'azurerm'
-            command: 'init'
-            backendServiceArm: 'devopsconnection'
-            backendAzureRmResourceGroupName: 'rgpipeline'
-            backendAzureRmStorageAccountName: 'stg123pipeline'
-            backendAzureRmContainerName: 'contpipeline'
-            backendAzureRmKey: 'terraform.tfstate'
-        - task: TerraformTask@5
-          inputs:
-            provider: 'azurerm'
-            command: 'plan'
-            environmentServiceNameAzureRM: 'devopsconnection'
-  - stage: terraformapply
-    displayName: terraform apply
-    jobs:
-      - job: terraforminit
-        displayName: terraform init
-        steps:
+          - checkout: self
+            clean: true
           - task: TerraformInstaller@1
+            displayName: Install Terraform
             inputs:
-              terraformVersion: 'latest'
-          - task: TerraformTask@5
+              terraformVersion: '$(terraformVersion)'
+          - pwsh: |
+              $ErrorActionPreference = 'Stop'
+              terraform fmt -check -recursive
+              if ($LASTEXITCODE -ne 0) { throw 'Terraform formatting check failed.' }
+              terraform init -backend=false -input=false
+              if ($LASTEXITCODE -ne 0) { throw 'Terraform initialization failed.' }
+              terraform validate
+              if ($LASTEXITCODE -ne 0) { throw 'Terraform validation failed.' }
+            displayName: Terraform fmt, init and validate
+
+  - stage: Plan
+    displayName: Create reviewed Terraform plan
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: Plan
+        displayName: Terraform plan
+        steps:
+          - checkout: self
+          - task: TerraformInstaller@1
+            displayName: Install Terraform
             inputs:
-              provider: 'azurerm'
-              command: 'init'
-              backendServiceArm: 'devopsconnection'
-              backendAzureRmResourceGroupName: 'rgpipeline'
-              backendAzureRmStorageAccountName: 'stg123pipeline'
-              backendAzureRmContainerName: 'contpipeline'
-              backendAzureRmKey: 'terraform.tfstate'
-          - task: TerraformTask@5
+              terraformVersion: '$(terraformVersion)'
+          - task: AzureCLI@2
+            displayName: Initialize backend and create plan
             inputs:
-              provider: 'azurerm'
-              command: 'apply'
-              environmentServiceNameAzureRM: 'devopsconnection'
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                $ErrorActionPreference = 'Stop'
+                terraform init -input=false -backend-config="resource_group_name=$(stateResourceGroup)" -backend-config="storage_account_name=$(stateStorageAccount)" -backend-config="container_name=$(stateContainer)" -backend-config="key=$(stateKey)" -backend-config="use_azuread_auth=true"
+                if ($LASTEXITCODE -ne 0) { throw 'Terraform backend initialization failed.' }
+                terraform plan -input=false -out="$(terraformPlanFile)"
+                if ($LASTEXITCODE -ne 0) { throw 'Terraform plan failed.' }
+          - publish: '$(terraformPlanFile)'
+            artifact: terraform-plan
+            displayName: Publish immutable Terraform plan
+
+  - stage: Approval
+    displayName: Manual approval before apply
+    dependsOn: Plan
+    condition: succeeded()
+    jobs:
+      - job: ManualApproval
+        displayName: Review Terraform plan
+        pool: server
+        timeoutInMinutes: 1440
+        steps:
+          - task: ManualValidation@1
+            timeoutInMinutes: 1440
+            inputs:
+              instructions: |
+                Review the terraform-plan artifact and confirm the target subscription.
+                Approve only when the planned changes are expected.
+              onTimeout: reject
+
+  - stage: Apply
+    displayName: Apply approved Terraform plan
+    dependsOn: Approval
+    condition: succeeded()
+    jobs:
+      - job: Apply
+        displayName: Apply saved plan
+        steps:
+          - checkout: self
+          - task: TerraformInstaller@1
+            displayName: Install Terraform
+            inputs:
+              terraformVersion: '$(terraformVersion)'
+          - download: current
+            artifact: terraform-plan
+          - task: AzureCLI@2
+            displayName: Apply the reviewed plan
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                $ErrorActionPreference = 'Stop'
+                terraform init -input=false -backend-config="resource_group_name=$(stateResourceGroup)" -backend-config="storage_account_name=$(stateStorageAccount)" -backend-config="container_name=$(stateContainer)" -backend-config="key=$(stateKey)" -backend-config="use_azuread_auth=true"
+                if ($LASTEXITCODE -ne 0) { throw 'Terraform backend initialization failed.' }
+                $planPath = "$(Pipeline.Workspace)/terraform-plan/tfplan"
+                if (-not (Test-Path $planPath)) { throw "Saved plan artifact not found: $planPath" }
+                terraform apply -input=false -auto-approve $planPath
+                if ($LASTEXITCODE -ne 0) { throw 'Terraform apply failed.' }
